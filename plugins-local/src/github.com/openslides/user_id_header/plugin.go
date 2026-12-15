@@ -59,15 +59,15 @@ func extractUserID(r *http.Request) int {
 		return 0
 	}
 
-	rawOsID, exists := claims["os_id"]
+	rawOsID, exists := claims["external_id"]
 	if !exists {
-		fmt.Println("header error: missing os_id in token claims")
+		fmt.Println("header error: missing external_id in token claims")
 		return 0
 	}
 
 	osID, err := strconv.Atoi(fmt.Sprintf("%v", rawOsID))
 	if err != nil {
-		fmt.Println("header error: invalid os_id value:", rawOsID)
+		fmt.Println("header error: invalid external_id value:", rawOsID)
 		return 0
 	}
 	return osID
