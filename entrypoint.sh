@@ -15,6 +15,7 @@ HTTPS_CERT_FILE="${HTTPS_CERT_FILE:-/certs/cert.pem}"
 HTTPS_KEY_FILE="${HTTPS_KEY_FILE:-/certs/key.pem}"
 ENABLE_AUTO_HTTPS="${ENABLE_AUTO_HTTPS:-}"
 EXTERNAL_ADDRESS="${EXTERNAL_ADDRESS:-openslides.example.com}"
+EXTERNAL_ADDRESS_IDP="${EXTERNAL_ADDRESS_IDP:-https://localhost:8800}"
 ACME_ENDPOINT="${ACME_ENDPOINT:-}"
 ACME_EMAIL="${ACME_EMAIL:-}"
 
@@ -35,18 +36,46 @@ PROJECTOR_HOST="${PROJECTOR_HOST:-projector}"
 PROJECTOR_PORT="${PROJECTOR_PORT:-9051}"
 MEDIA_HOST="${MEDIA_HOST:-media}"
 MEDIA_PORT="${MEDIA_PORT:-9006}"
+IDENTITY_HOST="${IDENTITY_HOST:-identity}"
+IDENTITY_PORT="${IDENTITY_PORT:-9014}"
 VOTE_HOST="${VOTE_HOST:-vote}"
 VOTE_PORT="${VOTE_PORT:-9013}"
 CLIENT_HOST="${CLIENT_HOST:-client}"
 CLIENT_PORT="${CLIENT_PORT:-9001}"
+IDP_HOST="${IDP_HOST:-zitadel-api}"
+IDP_HOST_PORT="${IDP_HOST_PORT:-8080}"
+IDP_LOGIN_HOST="${IDP_LOGIN_HOST:-zitadel-login}"
+IDP_LOGIN_HOST_PORT="${IDP_LOGIN_HOST_PORT:-3000}"
+INSTANCE_URL="${INSTANCE_URL:-https://localhost:8000}"
+IDP_URL_EXTERNAL="${IDP_URL_EXTERNAL:-https://localhost:8800}"
+IDP_URL_INTERNAL="${IDP_URL_INTERNAL:-h2c://zitadel-api:8080}"
 
 
 # =================================
 # = Build static / install config =
 # =================================
 
+# Get Zitadel Client ID
+IDP_PAT="$(cat /zitadel/bootstrap/admin.pat)"
+IDP_CLIENT_ID="$(cat /zitadel/bootstrap/client-id)"
+
 # Generate base config from template
 envsubst < /templates/traefik.yml > "$TRAEFIK_CONFIG"
+
+# Add OIDC plugin
+echo "Adding OIDC Plugin"
+cat >> "$TRAEFIK_CONFIG" << 'EOF'
+
+experimental:
+  plugins:
+    traefik-oidc-auth:
+      moduleName: github.com/sevensolutions/traefik-oidc-auth
+      version: v0.21.0
+  localPlugins:
+    user_id_header:
+      moduleName: github.com/openslides/user_id_header
+EOF
+
 
 # Add dashboard if enabled
 if [ -n "$ENABLE_DASHBOARD" ]; then
@@ -79,6 +108,29 @@ elif [ -n "$ENABLE_AUTO_HTTPS" ]; then
       tls:
         domains:
           - main: ${EXTERNAL_ADDRESS}
+        certResolver: acmeResolver
+EOF
+fi
+
+# Add entryPoints in accordance to HTTPS related variables
+cat >> "$TRAEFIK_CONFIG" << 'EOF'
+  idp:
+    address: ":8800"
+    http:
+EOF
+
+if [ -n "$ENABLE_LOCAL_HTTPS" ]; then
+  # Define tls property, which will cause all routers to terminate TLS and
+  # foward decrypted traffic.
+  cat >> "$TRAEFIK_CONFIG" << 'EOF'
+      tls: {}
+EOF
+elif [ -n "$ENABLE_AUTO_HTTPS" ]; then
+  # Also needs tls property, but with additional information for cert retrieval
+  cat >> "$TRAEFIK_CONFIG" << EOF
+      tls:
+        domains:
+          - idp: ${EXTERNAL_ADDRESS_IDP}
         certResolver: acmeResolver
 EOF
   # Additionally a plain HTTP endpoint to answer ACME challenges on must be
@@ -172,6 +224,67 @@ for service in $SERVICES; do
   envsubst < "$SERVICES_DIR/${service}.service" >> "$DYNAMIC_CONFIG"
 done
 
+# OIDC Middleware
+echo "Enabling OIDC authentication middleware"
+  cat >> "$DYNAMIC_CONFIG" << EOF
+
+  middlewares:
+    zitadel-cors:
+      headers:
+        accessControlAllowMethods:
+          - GET
+          - POST
+          - PUT
+          - DELETE
+          - OPTIONS
+          - PATCH
+        accessControlAllowHeaders:
+          - Authorization
+          - Content-Type
+          - X-CSRF-Token
+          - Accept
+          - Origin
+          - Link
+          - X-User-ID
+          - Cache-Control
+        accessControlAllowOriginList:
+          - "https://localhost:8000"
+          - "https://localhost:8080"
+        accessControlMaxAge: 600
+        addVaryHeader: true
+        accessControlAllowCredentials: true
+    oidc-auth:
+      plugin:
+        traefik-oidc-auth:
+          Secret: "GfhkqLMQvlTmb0P8a8uqT39vRHQGpw6D"
+          LogLevel: DEBUG
+          Provider:
+            Url: "${IDP_EXTERNAL_HOST}"
+            ClientId: "${IDP_CLIENT_ID}"
+            UsePkce: true
+            InsecureSkipVerify: true
+            ValidateIssuer: true
+            ValidIssuer: "${IDP_URL_EXTERNAL}"
+          UnauthorizedBehavior: Forward
+          UnauthenticatedBehavior: Forward
+          BypassAuthenticationRule: "PathPrefix(\`/\`)"
+          LoginUri: "/system/login"
+          LogoutUri: "/system/logout"
+          Headers:
+            - Name: "Authorization"
+              Value: "{{\`Bearer: {{ .accessToken }}\`}}"
+              IncludeWhen: "Public"
+          Scopes: ["openid", "profile", "email"]
+          SessionCookie:
+            HttpOnly: false
+            SameSite: lax
+            Secure: true
+    user-id:
+      plugin:
+        user_id_header: {}
+EOF
+
+cat $DYNAMIC_CONFIG
 
 # Finally start CMD
 exec "$@"
